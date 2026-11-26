@@ -14,13 +14,14 @@ def is_literal_enum_type(annotation: Any) -> bool:
     literal_enum_base = _get_literal_enum_base()
     if literal_enum_base is not None:
         try:
-            matched = issubclass(annotation, literal_enum_base)
-            if matched:
+            if issubclass(annotation, literal_enum_base):
                 _ensure_pydantic_support(annotation)
-            return matched
+                return True
         except TypeError:
             return False
 
+    # A class that is not the installed LiteralEnum still counts when it carries the
+    # same declared mapping and values contract.
     mapping = getattr(annotation, "mapping", None)
     values = getattr(annotation, "values", None)
     matched = isinstance(mapping, Mapping) and callable(values)

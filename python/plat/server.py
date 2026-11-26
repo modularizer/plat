@@ -89,6 +89,7 @@ def normalize_parameters(
     params: dict[str, Any],
     param_coercions: dict[str, str] | None = None,
     dis_allowed_params: list[str] | None = None,
+    input_model: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(params, dict):
         return params
@@ -102,15 +103,21 @@ def normalize_parameters(
                     f"Parameter '{key}' is disallowed in this API. Use '{suggestion}' instead."
                 )
 
-    aliases = param_coercions or {"query": "q", "search": "q", "format": "fmt"}
+    fields = getattr(input_model, "model_fields", None) or getattr(input_model, "__dataclass_fields__", {})
+    declared_names = set(fields)
+    for field in fields.values():
+        alias = getattr(field, "alias", None)
+        if isinstance(alias, str):
+            declared_names.add(alias)
+    aliases = param_coercions if param_coercions is not None else {"query": "q", "search": "q", "format": "fmt"}
     normalized = dict(params)
 
     for alias, canonical in aliases.items():
-        if alias in normalized and canonical:
+        if alias in normalized and canonical and alias not in declared_names:
             normalized.setdefault(canonical, normalized[alias])
             del normalized[alias]
 
-    if "page" in normalized or "pageSize" in normalized:
+    if not declared_names.intersection({"page", "pageSize"}) and ("page" in normalized or "pageSize" in normalized):
         page = int(normalized.get("page", 1))
         page_size = int(normalized.get("pageSize", 10))
         normalized.setdefault("limit", page_size)
@@ -738,11 +745,7 @@ class PLATServer:
             logger=self.logger,
             resolve_operation=self._resolve_operation,
             dispatch=self._dispatch_transport_call,
-            normalize_input=lambda input_data: normalize_parameters(
-                input_data,
-                self.options.param_coercions,
-                self.options.dis_allowed_params,
-            ),
+            normalize_input=lambda input_data: dict(input_data),
             serialize_value=lambda value: serialize_for_response(value, self.options.output_serializers),
             create_call_context=self._create_call_context,
             create_envelope=self._create_envelope,
@@ -816,6 +819,7 @@ class PLATServer:
                 input_data,
                 self.options.param_coercions,
                 self.options.dis_allowed_params,
+                route_meta.input_model,
             )
             ctx = RouteContext(
                 method=request.method,
@@ -1014,7 +1018,10 @@ class PLATServer:
             controller_meta=operation.controller_meta,
             full_path=operation.path,
             transport_method=envelope.method,
-            input_data=envelope.input,
+            input_data=normalize_parameters(
+                envelope.input, self.options.param_coercions,
+                self.options.dis_allowed_params, operation.route_meta.input_model,
+            ),
             ctx=envelope.ctx,
             request=envelope.request,
             response=envelope.response,

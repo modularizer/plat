@@ -398,3 +398,24 @@ class OpenAPIClientTests(unittest.TestCase):
 
             self.assertEqual(result["id"], "p7")
             self.assertEqual(captured_events[0]["event"], "log")
+
+
+def test_explicit_empty_input_preserves_required_referenced_body():
+    """A zero-field Pydantic contract still requires an explicit JSON object on HTTP."""
+    spec = {
+        "openapi": "3.1.0",
+        "info": {"title": "Probe", "version": "1"},
+        "components": {"schemas": {"Empty": {"type": "object", "properties": {}}}},
+        "paths": {"/probe": {"post": {
+            "operationId": "probe",
+            "requestBody": {"required": True, "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/Empty"}
+            }}},
+            "responses": {"200": {"description": "ok"}},
+        }}},
+    }
+    client = OpenAPISyncClient(spec)
+    recorded = []
+    client._request = lambda method, path, **kwargs: recorded.append(kwargs) or {}
+    client.call_operation("probe", {})
+    assert recorded[0]["json"] == {}

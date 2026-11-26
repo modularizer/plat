@@ -1,66 +1,343 @@
-"""
-plat CLI runtime — shared arg parsing, formatters, and dispatch.
-"""
+"""plat CLI runtime — one engine for spec methods, controller methods and CLI-only commands."""
+
+from __future__ import annotations
 
 import json
 import os
-import shutil
+import re
 import sys
 import urllib.parse
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
 from .logging import get_logger
 from .openapi_client import create_openapi_client
 
 logger = get_logger("plat.cli")
 
+# ── command names ────────────────────────────────────────────
 
-def parse_args(argv):
-    """Parse --key=value args into a dict with type coercion."""
-    result = {}
-    fmt = "json"
-    for arg in argv:
-        if not arg.startswith("--"):
+_SPLIT_CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+_SPLIT_ACRONYM = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_SPLIT_WORDS = re.compile(r"[\s_.\-]+")
+
+
+def name_words(name: str) -> tuple[str, ...]:
+    """Split a command spelling into lowercase words on case, dash, dot and space boundaries."""
+    spaced = _SPLIT_CAMEL.sub(r"\1 \2", name)
+    spaced = _SPLIT_ACRONYM.sub(r"\1 \2", spaced)
+    return tuple(word.casefold() for word in _SPLIT_WORDS.split(spaced) if word)
+
+
+def normalize_name(name: str) -> str:
+    """Return the comparison key shared by every spelling of one command."""
+    return "".join(name_words(name))
+
+
+@dataclass(frozen=True)
+class ResolvedCommand:
+    """Say which declared name the leading words used, and how many words it took."""
+
+    name: str | None = None
+    consumed: int = 0
+    reason: str = "unknown"
+    candidates: tuple[str, ...] = ()
+
+    @property
+    def matched(self) -> bool:
+        """Report whether the leading words named exactly one command."""
+        return self.name is not None
+
+
+def _is_name_token(token: str) -> bool:
+    """Report whether a token may be part of a command name rather than a flag or value."""
+    return not token.startswith(("-", "{", "[")) and "=" not in token
+
+
+def resolve_command(names: Sequence[str], argv: Sequence[str]) -> ResolvedCommand:
+    """Resolve the leading words to one declared name, preferring the longest spelling.
+
+    ``run clone feed``, ``runCloneFeed`` and ``run_clone_feed`` all name the same command.
+    Two names that normalize identically are ambiguous, never guessed.
+    """
+    by_key: dict[str, list[str]] = {}
+    for name in names:
+        by_key.setdefault(normalize_name(name), []).append(name)
+    run = 0
+    while run < len(argv) and _is_name_token(argv[run]):
+        run += 1
+    for length in range(run, 0, -1):
+        if length == 1 and argv[0] in names:
+            return ResolvedCommand(name=argv[0], consumed=1)
+        matches = by_key.get(normalize_name(" ".join(argv[:length])))
+        if matches is None:
             continue
-        if "=" in arg:
-            key, val = arg[2:].split("=", 1)
-        else:
-            key, val = arg[2:], True
+        if len(matches) == 1:
+            return ResolvedCommand(name=matches[0], consumed=length)
+        return ResolvedCommand(reason="ambiguous", candidates=tuple(matches))
+    return ResolvedCommand()
 
-        if key == "format":
-            fmt = val if isinstance(val, str) else "json"
+
+# ── commands and options ────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class CliParameter:
+    """Describe one flag a command accepts.
+
+    ``takes_value`` is false for a switch: ``--verbose`` is the whole input and never
+    consumes the word after it. A value flag accepts ``--key=value`` or ``--key value``.
+    """
+
+    name: str
+    required: bool = False
+    help: str = ""
+    takes_value: bool = True
+
+
+@dataclass(frozen=True)
+class CliCommand:
+    """Describe one callable operation exposed as a command."""
+
+    name: str
+    summary: str = ""
+    params: tuple[CliParameter, ...] = ()
+
+
+@dataclass(frozen=True)
+class CliParsed:
+    """Carry parsed flags, the selected format and the bare words in order."""
+
+    input: Mapping[str, object] = field(default_factory=dict)
+    format: str = ""
+    words: tuple[str, ...] = ()
+
+
+CliCall = Callable[[CliCommand, Mapping[str, object], "CliContext"], object]
+"""Invoke one command's operation with validated input."""
+
+CliHandler = Callable[["CliContext"], object]
+"""Run one CLI layer; returning a value prints it in the chosen format."""
+
+CliParser = Callable[[Sequence[str], CliCommand | None], CliParsed]
+"""Read flags and bare words for one command."""
+
+Formatter = Callable[[object], str]
+"""Render one result for the console."""
+
+
+@dataclass(frozen=True)
+class CliContext:
+    """Give one command everything it may read, say and run."""
+
+    argv: tuple[str, ...]
+    name: str
+    command: CliCommand | None
+    input: Mapping[str, object]
+    format: str
+    log: Callable[[str], None]
+    error: Callable[[str], None]
+    invoke: Callable[[Mapping[str, object] | None], object] = lambda _input=None: None
+
+    def operation_input(self) -> dict[str, object]:
+        """Return only the flags the declared operation accepts, dropping CLI-only ones."""
+        if self.command is None:
+            return dict(self.input)
+        declared = {_camel_flag(param.name) for param in self.command.params}
+        return {key: value for key, value in self.input.items() if key in declared}
+
+
+@dataclass(frozen=True)
+class CliUnknown:
+    """Report words that named no command, with the names that were close."""
+
+    argv: tuple[str, ...]
+    reason: str
+    candidates: tuple[str, ...]
+
+    @property
+    def words(self) -> str:
+        """Return the untaken words joined for a fallback command, without flags."""
+        return " ".join(token for token in self.argv if not token.startswith("-"))
+
+
+@dataclass(frozen=True)
+class CliCustomCommand:
+    """Describe a CLI-only command: its own flags, positional words and handler."""
+
+    handler: CliHandler
+    summary: str = ""
+    params: tuple[CliParameter, ...] = ()
+    positional: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CliExtension:
+    """Add CLI-only flags and presentation to a declared operation without replacing it.
+
+    The handler runs instead of the plain call, so it may validate its own input and use
+    ``context.invoke(...)`` to run the operation itself. Returning a value prints it.
+    """
+
+    handler: CliHandler
+    params: tuple[CliParameter, ...] = ()
+    positional: tuple[str, ...] = ()
+
+
+@dataclass
+class CliIo:
+    """Replace console output for embedding and tests."""
+
+    log: Callable[[str], None] = print
+    error: Callable[[str], None] = lambda text: print(text, file=sys.stderr)
+
+
+@dataclass
+class CliOptions:
+    """Everything a CLI may change without replacing the engine."""
+
+    call: CliCall | None = None
+    commands: Mapping[str, CliCustomCommand] = field(default_factory=dict)
+    extensions: Mapping[str, CliExtension] = field(default_factory=dict)
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    positional: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    on_unknown: Callable[[CliUnknown, CliContext], bool] | None = None
+    parse_args: CliParser | None = None
+    render_help: Callable[[tuple[CliCommand, ...], "CliOptions"], str] | None = None
+    formatters: Mapping[str, Formatter] = field(default_factory=dict)
+    title: str = "plat"
+    default_format: str = "json"
+    io: CliIo = field(default_factory=CliIo)
+
+
+# ── argument parsing ────────────────────────────────────────
+
+_RAW_FLAG = re.compile(r"^--([\w-]+)=(.*)$")
+_BARE_FLAG = re.compile(r"^--([\w-]+)$")
+_NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _coerce_flag_value(raw: str) -> object:
+    """Read a flag value as a boolean, number or JSON literal where it plainly is one."""
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    if _NUMBER.match(raw):
+        return float(raw) if "." in raw else int(raw)
+    if raw.startswith(("{", "[")):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+    return raw
+
+
+def _camel_flag(name: str) -> str:
+    """Read a dashed flag as the snake/camel parameter name the handler expects."""
+    return name.replace("-", "_")
+
+
+def _dashed_flag(name: str) -> str:
+    """Present a snake_case contract field as the dashed flag a console offers."""
+    return name.replace("_", "-")
+
+
+def default_parse_args(argv: Sequence[str], command: CliCommand | None = None) -> CliParsed:
+    """Read `--key=value`, `--key value`, declared switches and bare words.
+
+    Only a declared value flag takes the next word as its value; a declared switch, an
+    undeclared flag and a flag at the end of the line are all switches. An undeclared flag
+    therefore never swallows a word someone meant as a positional argument. `--format`
+    selects the output.
+    """
+    params = command.params if command is not None else ()
+    value_flags = {_camel_flag(parameter.name) for parameter in params if parameter.takes_value}
+    values: dict[str, object] = {}
+    words: list[str] = []
+    output_format = ""
+    position = 0
+    while position < len(argv):
+        token = argv[position]
+        position += 1
+        raw_flag = _RAW_FLAG.match(token)
+        if raw_flag is not None:
+            key, raw = raw_flag.group(1), raw_flag.group(2)
+            if key == "format":
+                output_format = raw
+                continue
+            values[_camel_flag(key)] = _coerce_flag_value(raw)
             continue
-
-        key = key.replace("-", "_")
-
-        if val is True:
-            pass
-        elif val.lower() == "true":
-            val = True
-        elif val.lower() == "false":
-            val = False
-        else:
-            try:
-                val = int(val)
-            except ValueError:
-                try:
-                    val = float(val)
-                except ValueError:
-                    if val.startswith("{") or val.startswith("["):
-                        try:
-                            val = json.loads(val)
-                        except json.JSONDecodeError:
-                            pass
-
-        result[key] = val
-    return result, fmt
+        bare_flag = _BARE_FLAG.match(token)
+        if bare_flag is not None:
+            key = bare_flag.group(1)
+            if key == "format":
+                output_format = ""
+                continue
+            following = argv[position] if position < len(argv) else None
+            if _camel_flag(key) in value_flags and following and _is_name_token(following):
+                values[_camel_flag(key)] = _coerce_flag_value(following)
+                position += 1
+                continue
+            values[_camel_flag(key)] = True
+            continue
+        words.append(token)
+    return CliParsed(input=values, format=output_format, words=tuple(words))
 
 
-# ── formatters ───────────────────────────────────────────────
+def _apply_positional(
+    values: dict[str, object], params: Sequence[str], words: Sequence[str]
+) -> None:
+    """Fill declared parameters from bare words; the last one takes every remaining word."""
+    remaining = list(words)
+    for position, param in enumerate(params):
+        if param in values or not remaining:
+            continue
+        if position == len(params) - 1:
+            values[param] = " ".join(remaining)
+            remaining.clear()
+            continue
+        values[param] = remaining.pop(0)
 
-def format_json(data):
-    return json.dumps(data, indent=2, default=str)
+
+# ── formatters ──────────────────────────────────────────────
+
+DASH = "\u2014"
+ELLIPSIS = "\u2026"
+HORIZONTAL = "\u2500"
+VERTICAL = "\u2502"
+TOP_LEFT = "\u250c"
+TOP_MID = "\u252c"
+TOP_RIGHT = "\u2510"
+MIDDLE_LEFT = "\u251c"
+MIDDLE_MID = "\u253c"
+MIDDLE_RIGHT = "\u2524"
+BOTTOM_LEFT = "\u2514"
+BOTTOM_MID = "\u2534"
+BOTTOM_RIGHT = "\u2518"
+"""The box-drawing characters a table shares with its header and borders."""
 
 
-def format_yaml(data, indent=0):
+def _plain(value: object) -> object:
+    """Reduce a typed result to JSON-compatible values without a serialization library."""
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump(mode="json")
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def format_json(data: object) -> str:
+    """Render a result as indented JSON, including typed models."""
+    return json.dumps(_plain(data), indent=2, default=str)
+
+
+def format_yaml(data: object, indent: int = 0) -> str:
+    """Render a result as YAML-shaped text without a YAML dependency."""
     pad = "  " * indent
     if data is None:
         return "null"
@@ -98,29 +375,30 @@ def format_yaml(data, indent=0):
     return str(data)
 
 
-def format_human(data, indent=0):
+def format_human(data: object, indent: int = 0) -> str:
+    """Render a result as short labelled lines."""
     pad = "  " * indent
     if data is None:
-        return f"{pad}\u2014"
+        return f"{pad}{DASH}"
     if not isinstance(data, (dict, list)):
         return f"{pad}{data}"
     if isinstance(data, list):
         if not data:
             return f"{pad}(empty)"
-        lines = []
-        for i, item in enumerate(data, 1):
-            lines.append(f"{pad}{i}. {format_human(item, 0).lstrip()}")
-        return "\n".join(lines)
+        return "\n".join(
+            f"{pad}{i}. {format_human(item, 0).lstrip()}" for i, item in enumerate(data, 1)
+        )
     lines = []
     for k, v in data.items():
         if isinstance(v, (dict, list)):
             lines.append(f"{pad}{k}:\n{format_human(v, indent + 1)}")
         else:
-            lines.append(f"{pad}{k}: {v if v is not None else '\u2014'}")
+            lines.append(f"{pad}{k}: {v if v is not None else DASH}")
     return "\n".join(lines)
 
 
-def format_table(data):
+def format_table(data: object) -> str:
+    """Render rows of equally named values as a bordered table."""
     if isinstance(data, list):
         rows = data
     elif isinstance(data, dict):
@@ -132,57 +410,46 @@ def format_table(data):
     if not rows:
         return "(empty)"
     if not isinstance(rows[0], dict):
-        return "\n".join(str(r) for r in rows)
+        return "\n".join(str(row) for row in rows)
 
-    flat_rows = []
-    for row in rows:
-        flat = {}
-        for k, v in row.items():
-            flat[k] = json.dumps(v, default=str) if isinstance(v, (dict, list)) else str(v if v is not None else "")
-        flat_rows.append(flat)
+    flat_rows = [
+        {
+            key: json.dumps(value, default=str)
+            if isinstance(value, (dict, list))
+            else str(value if value is not None else "")
+            for key, value in row.items()
+        }
+        for row in rows
+    ]
+    cols = list(dict.fromkeys(key for row in flat_rows for key in row))
+    widths = {
+        col: max([len(col), *(len(row.get(col, "")) for row in flat_rows)]) for col in cols
+    }
 
-    cols = list(dict.fromkeys(k for row in flat_rows for k in row))
-    term_width = shutil.get_terminal_size().columns
+    def trunc(text: str, width: int) -> str:
+        return text[: width - 1] + ELLIPSIS if len(text) > width else text
 
-    widths = {}
-    for col in cols:
-        widths[col] = len(col)
-        for row in flat_rows:
-            widths[col] = max(widths[col], len(row.get(col, "")))
+    def border(left: str, middle: str, right: str) -> str:
+        return left + middle.join(HORIZONTAL * (widths[c] + 2) for c in cols) + right
 
-    borders = 1 + len(cols) * 3
-    total = borders + sum(widths.values())
-    while total > term_width:
-        widest = max(cols, key=lambda c: widths[c])
-        if widths[widest] <= 4:
-            break
-        widths[widest] = max(4, widths[widest] - 1)
-        total = borders + sum(widths.values())
+    def cells(values: Mapping[str, str]) -> str:
+        return VERTICAL + VERTICAL.join(
+            " " + trunc(values.get(col, ""), widths[col]).ljust(widths[col]) + " "
+            for col in cols
+        ) + VERTICAL
 
-    def trunc(s, w):
-        return s[:w - 1] + "\u2026" if len(s) > w else s
-
-    def hline(left, mid, right):
-        return left + mid.join("\u2500" * (widths[c] + 2) for c in cols) + right
-
-    def data_row(row):
-        return "\u2502" + "\u2502".join(
-            " " + trunc(row.get(c, ""), widths[c]).ljust(widths[c]) + " " for c in cols
-        ) + "\u2502"
-
-    lines = []
-    lines.append(hline("\u250c", "\u252c", "\u2510"))
-    lines.append("\u2502" + "\u2502".join(
-        " " + trunc(c, widths[c]).ljust(widths[c]) + " " for c in cols
-    ) + "\u2502")
-    lines.append(hline("\u251c", "\u253c", "\u2524"))
-    for row in flat_rows:
-        lines.append(data_row(row))
-    lines.append(hline("\u2514", "\u2534", "\u2518"))
+    lines = [
+        border(TOP_LEFT, TOP_MID, TOP_RIGHT),
+        cells({col: col for col in cols}),
+        border(MIDDLE_LEFT, MIDDLE_MID, MIDDLE_RIGHT),
+        *(cells(row) for row in flat_rows),
+        border(BOTTOM_LEFT, BOTTOM_MID, BOTTOM_RIGHT),
+    ]
     return "\n".join(lines)
 
 
-def format_csv(data):
+def format_csv(data: object) -> str:
+    """Render rows of equally named values as CSV."""
     import csv
     import io
 
@@ -197,184 +464,391 @@ def format_csv(data):
     if not rows:
         return ""
     if not isinstance(rows[0], dict):
-        return "\n".join(str(r) for r in rows)
+        return "\n".join(str(row) for row in rows)
 
-    cols = list(dict.fromkeys(k for row in rows for k in row))
-    buf = io.StringIO()
-    writer = csv.writer(buf)
+    cols = list(dict.fromkeys(key for row in rows for key in row))
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
     writer.writerow(cols)
     for row in rows:
         writer.writerow(
-            json.dumps(row.get(c), default=str) if isinstance(row.get(c), (dict, list))
-            else str(row.get(c, "")) if row.get(c) is not None else ""
-            for c in cols
+            json.dumps(row.get(col), default=str)
+            if isinstance(row.get(col), (dict, list))
+            else str(row.get(col, ""))
+            if row.get(col) is not None
+            else ""
+            for col in cols
         )
-    return buf.getvalue().rstrip()
+    return buffer.getvalue().rstrip()
 
 
-def output(data, fmt):
-    if fmt == "yaml":
-        logger.info("%s", format_yaml(data))
-    elif fmt == "table":
-        logger.info("%s", format_table(data))
-    elif fmt == "csv":
-        logger.info("%s", format_csv(data))
-    elif fmt == "human":
-        logger.info("%s", format_human(data))
+DEFAULT_FORMATTERS: Mapping[str, Formatter] = {
+    "json": format_json,
+    "yaml": format_yaml,
+    "human": format_human,
+    "table": format_table,
+    "csv": format_csv,
+}
+"""Every console format the engine prints without a custom formatter."""
+
+
+def output(data: object, fmt: str) -> None:
+    """Print one result through the named format, defaulting to JSON."""
+    logger.info("%s", DEFAULT_FORMATTERS.get(fmt, format_json)(data))
+
+
+# ── the engine ─────────────────────────────────────────────
+
+
+def _render_params(params: Sequence[CliParameter], positional: Sequence[str] = ()) -> str:
+    """Render one command's flags, marking the optional ones and the filled-by-word ones."""
+    return " ".join(
+        f"--{param.name}" if param.required else f"[--{param.name}]"
+        for param in params
+        if param.name not in positional
+    )
+
+
+def _render_positional(params: Sequence[str]) -> str:
+    """Render the bare words a command fills, marking the one that takes the rest."""
+    return " ".join(
+        f"<{param}...>" if index == len(params) - 1 else f"<{param}>"
+        for index, param in enumerate(params)
+    )
+
+
+def default_help(commands: Sequence[CliCommand], options: CliOptions) -> str:
+    """List what the CLI can run, its flags and the one output convention."""
+    lines = [
+        f"{options.title} CLI",
+        "",
+        "Usage: <command> [--key=value ...] [--flag] [--format=json|yaml|table|csv|human]",
+        "",
+        "Commands:",
+    ]
+    for name, custom in options.commands.items():
+        suffix = f"  {DASH} {custom.summary}" if custom.summary else ""
+        words = _render_positional(custom.positional)
+        flags = _render_params(custom.params, custom.positional)
+        lines.append(f"  {name:<24} {words} {flags}{suffix}".rstrip())
+    for command in commands:
+        if command.name in options.commands:
+            continue
+        extension = options.extensions.get(command.name)
+        params = (*command.params, *(extension.params if extension is not None else ()))
+        positional = (
+            extension.positional
+            if extension is not None and extension.positional
+            else options.positional.get(command.name, ())
+        )
+        suffix = f"  {DASH} {command.summary}" if command.summary else ""
+        words = _render_positional(positional)
+        flags = _render_params(params, positional)
+        lines.append(f"  {command.name:<24} {words} {flags}{suffix}".rstrip())
+    return "\n".join(lines)
+
+
+def _unknown_message(first: str, reason: str, candidates: tuple[str, ...]) -> str:
+    """Name the words that failed and the closest declared commands."""
+    if reason == "ambiguous":
+        return f"Ambiguous command: {first}. Could be: {', '.join(candidates)}."
+    return f"Unknown command: {first}. Run with --help for available commands."
+
+
+def run_cli(
+    commands: Sequence[CliCommand],
+    options: CliOptions,
+    argv: Sequence[str] | None = None,
+) -> int:
+    """Run one command through the engine and return the exit code.
+
+    CLI-only commands are matched before operations, so a CLI that only adds commands
+    never needs a transport. Words that name no command may be handled by
+    ``options.on_unknown``; otherwise the engine names them and the commands it has.
+    """
+    arguments = tuple(sys.argv[1:] if argv is None else argv)
+    log, error = options.io.log, options.io.error
+    parser = options.parse_args or default_parse_args
+    render_help = options.render_help or default_help
+    if not arguments or arguments[0] in {"help", "--help", "-h"}:
+        log(render_help(tuple(commands), options))
+        return 0
+    if any(token in {"--help", "-h"} for token in arguments):
+        log(render_help(tuple(commands), options))
+        return 0
+
+    declared = (*options.commands, *options.aliases, *(command.name for command in commands))
+    operation_names = {command.name for command in commands}
+    resolved = resolve_command(declared, arguments)
+    if resolved.matched:
+        canonical = options.aliases.get(str(resolved.name), str(resolved.name))
+        if canonical not in options.commands and canonical not in operation_names:
+            resolved = ResolvedCommand(reason="unknown", candidates=())
+    if not resolved.matched:
+        fallback = CliContext(
+            argv=arguments,
+            name="",
+            command=None,
+            input={},
+            format=options.default_format,
+            log=log,
+            error=error,
+        )
+        report = CliUnknown(
+            argv=arguments, reason=resolved.reason, candidates=resolved.candidates
+        )
+        if options.on_unknown is not None and options.on_unknown(report, fallback):
+            return 0
+        error(_unknown_message(arguments[0], resolved.reason, resolved.candidates))
+        return 1
+
+    name = options.aliases.get(str(resolved.name), str(resolved.name))
+    custom = options.commands.get(name)
+    command = (
+        None
+        if custom is not None
+        else next((item for item in commands if item.name == name), None)
+    )
+    extension = None if command is None else options.extensions.get(name)
+    rest = arguments[resolved.consumed :]
+    if custom is not None:
+        spec = CliCommand(name=name, summary=custom.summary, params=custom.params)
+    elif command is not None:
+        spec = CliCommand(
+            name=name,
+            summary=command.summary,
+            params=(*command.params, *(extension.params if extension is not None else ())),
+        )
     else:
-        logger.info("%s", format_json(data))
+        spec = None
+    parsed = parser(rest, spec)
+    values = dict(parsed.input)
+    if custom is not None:
+        positional = custom.positional
+    elif extension is not None and extension.positional:
+        positional = extension.positional
+    else:
+        positional = options.positional.get(name, ())
+    _apply_positional(values, positional, parsed.words)
 
+    def call_operation(override: Mapping[str, object] | None = None) -> object:
+        """Run the declared operation with the caller's input and the engine transport."""
+        if command is None:
+            raise ValueError(f"{name} has no declared operation to run")
+        if options.call is None:
+            raise ValueError(f"{name} needs a transport: pass CliOptions.call")
+        return options.call(command, dict(values if override is None else override), context)
 
-def run_cli(api_client_class, spec_path="openapi.json"):
-    """Generic CLI entry point. Pass in the ApiClient class and spec path."""
-    import pathlib
-    spec_file = pathlib.Path(__file__).parent / spec_path
-    with open(spec_file) as f:
-        spec = json.load(f)
-
-    # extract commands from spec
-    commands = {}
-    aliases = {}
-    command_meta = []
-    for url_path, methods in spec.get("paths", {}).items():
-        for http_method, op in methods.items():
-            op_id = op.get("operationId")
-            if not op_id:
-                continue
-            params = []
-            for p in op.get("parameters", []):
-                params.append({"name": p["name"], "required": p.get("required", False)})
-            body_schema = (op.get("requestBody", {}).get("content", {})
-                           .get("application/json", {}).get("schema", {}))
-            req_set = set(body_schema.get("required", []))
-            for name in body_schema.get("properties", {}):
-                params.append({"name": name, "required": name in req_set})
-
-            snake = _to_snake_case(op_id)
-            commands[snake] = {"method": http_method.upper(), "path": url_path, "params": params, "summary": op.get("summary", "")}
-            if snake != op_id:
-                aliases[op_id] = snake
-            command_meta.append((snake, params, op.get("summary", "")))
-
-    if len(sys.argv) < 2 or sys.argv[1] in ("help", "--help", "-h"):
-        title = spec.get("info", {}).get("title", "API")
-        logger.info("%s", f"{title} CLI\n")
-        logger.info("%s", "Usage: <command> [--key=value ...] [--format=json|yaml|table|csv|human]\n")
-        logger.info("%s", "Commands:")
-        for name, params, summary in command_meta:
-            ps = " ".join(
-                f"--{p['name']}" if p["required"] else f"[--{p['name']}]"
-                for p in params
-            )
-            desc = f"  \u2014 {summary}" if summary else ""
-            logger.info("%s", f"  {name:<30} {ps}{desc}")
-        logger.info("%s", "\nEnvironment Variables:")
-        logger.info("%s", "  API_URL        Base URL (default: from spec or http://localhost:3000)")
-        logger.info("%s", "  API_TOKEN      Bearer auth token")
-        sys.exit(0)
-
-    command = sys.argv[1]
-    command = aliases.get(command, command)
-
-    if command not in commands:
-        logger.error("Unknown command: %s. Run with --help for available commands.", command)
-        sys.exit(1)
-
-    base_url = os.environ.get("API_URL", spec.get("servers", [{}])[0].get("url", "http://localhost:3000"))
-    client = api_client_class(base_url)
-    kwargs, fmt = parse_args(sys.argv[2:])
-
+    context = CliContext(
+        argv=rest,
+        name=name,
+        command=command,
+        input=values,
+        format=parsed.format or options.default_format,
+        log=log,
+        error=error,
+        invoke=call_operation,
+    )
     try:
-        method = getattr(client, command)
-        result = method(**kwargs)
-        output(result, fmt)
-    except Exception as e:
-        logger.error("%s", str(e))
-        sys.exit(1)
+        if custom is not None:
+            result = custom.handler(context)
+        elif extension is not None:
+            result = extension.handler(context)
+        elif command is not None:
+            result = call_operation()
+        else:
+            result = None
+    except Exception as exc:  # noqa: BLE001 - the CLI boundary reports any failure as one line
+        message = str(exc).strip() or exc.__class__.__name__
+        error(f"{name}: {message}")
+        return 1
+    if result is None:
+        return 0
+    formatter = options.formatters.get(context.format) or DEFAULT_FORMATTERS.get(context.format)
+    if formatter is None:
+        available = ", ".join((*DEFAULT_FORMATTERS, *options.formatters))
+        error(f"{name}: unknown format {context.format}; available: {available}")
+        return 1
+    log(formatter(result))
+    return 0
 
 
-def _to_snake_case(s):
-    import re
-    s = re.sub(r"[^A-Za-z0-9]+", "_", s)
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
-    s = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", s)
-    return s.strip("_").lower()
+# ── commands from an OpenAPI document ──────────────────────
 
 
-def extract_spec_commands(spec):
-    commands = {}
-    aliases = {}
-    command_meta = []
-    for url_path, methods in spec.get("paths", {}).items():
-        for http_method, op in methods.items():
-            op_id = op.get("operationId")
-            if not op_id:
+def _takes_value(field: object) -> bool:
+    """Report whether a schema property needs a written value rather than a bare flag."""
+    return not (isinstance(field, Mapping) and field.get("type") == "boolean")
+
+
+def commands_from_spec(spec: Mapping[str, Any]) -> tuple[CliCommand, ...]:
+    """Describe every operation in an OpenAPI document as one command."""
+    commands: list[CliCommand] = []
+    for _url_path, methods in (spec.get("paths") or {}).items():
+        if not isinstance(methods, Mapping):
+            continue
+        for _http_method, operation in methods.items():
+            if not isinstance(operation, Mapping) or not operation.get("operationId"):
                 continue
-            params = []
-            for p in op.get("parameters", []):
-                params.append({"name": p["name"], "required": p.get("required", False), "in": p.get("in")})
-            body_schema = (op.get("requestBody", {}).get("content", {})
-                           .get("application/json", {}).get("schema", {}))
-            req_set = set(body_schema.get("required", []))
-            for name in body_schema.get("properties", {}):
-                params.append({"name": name, "required": name in req_set, "in": "body"})
+            params: list[CliParameter] = []
+            for param in operation.get("parameters") or ():
+                if isinstance(param, Mapping) and isinstance(param.get("name"), str):
+                    params.append(CliParameter(param["name"], bool(param.get("required"))))
+            body = ((operation.get("requestBody") or {}).get("content") or {}).get(
+                "application/json"
+            ) or {}
+            schema = body.get("schema") or {}
+            required = set(schema.get("required") or ())
+            for field_name, property_schema in (schema.get("properties") or {}).items():
+                params.append(
+                    CliParameter(
+                        _dashed_flag(str(field_name)),
+                        field_name in required,
+                        takes_value=_takes_value(property_schema),
+                    )
+                )
+            commands.append(
+                CliCommand(
+                    name=str(operation["operationId"]),
+                    summary=str(operation.get("summary") or ""),
+                    params=tuple(params),
+                )
+            )
+    return tuple(commands)
 
-            snake = _to_snake_case(op_id)
-            commands[snake] = {
-                "method": http_method.upper(),
-                "path": url_path,
-                "params": params,
-                "summary": op.get("summary", ""),
-                "requestBody": op.get("requestBody", {}),
-            }
-            if snake != op_id:
-                aliases[op_id] = snake
-            command_meta.append((snake, params, op.get("summary", "")))
-    return commands, aliases, command_meta
+
+def commands_from_tools(tools: Mapping[str, Mapping[str, Any]]) -> tuple[CliCommand, ...]:
+    """Describe every operation a PLAT server registered as one command."""
+    commands: list[CliCommand] = []
+    for tool_name, tool in tools.items():
+        schema = tool.get("input_schema") or {}
+        required = set(schema.get("required") or ())
+        properties = schema.get("properties") or {}
+        commands.append(
+            CliCommand(
+                name=str(tool.get("name") or tool_name),
+                summary=str(tool.get("summary") or ""),
+                params=tuple(
+                    CliParameter(
+                        _dashed_flag(str(name)),
+                        name in required,
+                        takes_value=_takes_value(property_schema),
+                    )
+                    for name, property_schema in properties.items()
+                ),
+            )
+        )
+    return tuple(commands)
 
 
-def _replace_path_params(path, values):
+def _replace_path_params(path: str, values: Mapping[str, object]) -> str:
+    """Fill one route's path placeholders with URL-encoded caller values."""
     for key, value in values.items():
         path = path.replace("{" + key + "}", urllib.parse.quote(str(value), safe=""))
     return path
 
 
-def request_spec_command(spec, command, input_data, base_url=None):
-    base_url = base_url or os.environ.get("API_URL") or spec.get("servers", [{}])[0].get("url", "http://localhost:3000")
+def request_spec_command(
+    spec: Mapping[str, Any],
+    command: Mapping[str, str],
+    input_data: Mapping[str, object],
+    base_url: str | None = None,
+) -> object:
+    """Send one declared operation over HTTP and return its decoded result."""
+    base_url = (
+        base_url
+        or os.environ.get("API_URL")
+        or (spec.get("servers") or [{}])[0].get("url", "http://localhost:3000")
+    )
     client = create_openapi_client(spec, base_url=base_url)
-    return client.call_route(command["method"], command["path"], input_data)
+    return client.call_route(
+        command["method"], _replace_path_params(command["path"], input_data), dict(input_data)
+    )
 
 
-def run_spec_cli(spec, argv=None, base_url=None):
-    commands, aliases, command_meta = extract_spec_commands(spec)
-    argv = argv or sys.argv[1:]
+def run_spec_cli(
+    spec: Mapping[str, Any],
+    argv: Sequence[str] | None = None,
+    base_url: str | None = None,
+) -> None:
+    """Run an OpenAPI document's operations as CLI commands over HTTP."""
+    routes = {
+        str(operation["operationId"]): {
+            "method": str(http_method).upper(),
+            "path": str(url_path),
+        }
+        for url_path, methods in (spec.get("paths") or {}).items()
+        if isinstance(methods, Mapping)
+        for http_method, operation in methods.items()
+        if isinstance(operation, Mapping) and operation.get("operationId")
+    }
 
-    if not argv or argv[0] in ("help", "--help", "-h"):
-        title = spec.get("info", {}).get("title", "API")
-        logger.info("%s", f"{title} CLI\n")
-        logger.info("%s", "Usage: <command> [--key=value ...] [--format=json|yaml|table|csv|human]\n")
-        logger.info("%s", "Commands:")
-        for name, params, summary in command_meta:
-            ps = " ".join(
-                f"--{p['name']}" if p["required"] else f"[--{p['name']}]"
-                for p in params
-            )
-            desc = f"  — {summary}" if summary else ""
-            logger.info("%s", f"  {name:<30} {ps}{desc}")
-        logger.info("%s", "\nEnvironment Variables:")
-        logger.info("%s", "  API_URL        Base URL (default: from spec or http://localhost:3000)")
-        logger.info("%s", "  API_TOKEN      Bearer auth token")
-        return
+    def call(
+        command: CliCommand, input_data: Mapping[str, object], context: CliContext
+    ) -> object:
+        del context
+        route = routes.get(command.name, {"method": "POST", "path": "/" + command.name})
+        return request_spec_command(spec, route, input_data, base_url=base_url)
 
-    command_name = aliases.get(argv[0], argv[0])
-    if command_name not in commands:
-        logger.error("Unknown command: %s. Run with --help for available commands.", argv[0])
-        sys.exit(1)
+    options = CliOptions(
+        call=call,
+        title=str((spec.get("info") or {}).get("title") or "API"),
+        io=CliIo(log=lambda text: logger.info("%s", text)),
+    )
+    code = run_cli(
+        commands_from_spec(spec), options, tuple(sys.argv[1:] if argv is None else argv)
+    )
+    if code:
+        raise SystemExit(code)
 
-    kwargs, fmt = parse_args(argv[1:])
-    try:
-        result = request_spec_command(spec, commands[command_name], kwargs, base_url=base_url)
-        output(result, fmt)
-    except Exception as exc:
-        logger.error("%s", str(exc))
-        sys.exit(1)
+
+# ── commands from controllers, in process ──────────────────
+
+
+def controller_operations(
+    *controller_classes: type[Any],
+) -> tuple[
+    tuple[CliCommand, ...],
+    Callable[[CliCommand, Mapping[str, object], CliContext], object],
+]:
+    """Describe controllers' operations and return the in-process transport for them.
+
+    Every registered operation becomes one command, and its declared input contract is
+    validated exactly as the HTTP endpoint would validate it. No server is started.
+    """
+    from .server import create_server
+
+    server = create_server(
+        {"openapi": False, "swagger": False, "redoc": False, "rpc": False, "calls": None},
+        *controller_classes,
+    )
+
+    def call(
+        command: CliCommand, input_data: Mapping[str, object], context: CliContext
+    ) -> object:
+        del context
+        operation = server.rpc_operations_by_id.get(command.name)
+        if operation is None:
+            raise ValueError(f"{command.name} is not a registered PLAT operation")
+        input_model = operation.route_meta.input_model
+        if input_model is None:
+            return operation.bound_method()
+        return operation.bound_method(input_model(**dict(input_data)))
+
+    return commands_from_tools(server.tools), call
+
+
+def run_controller_cli(
+    *controller_classes: type[Any],
+    argv: Sequence[str] | None = None,
+    options: CliOptions | None = None,
+) -> int:
+    """Run controllers' own operations as CLI commands in this process, with no server."""
+    commands, call = controller_operations(*controller_classes)
+    settings = options or CliOptions()
+    settings.call = call
+    return run_cli(commands, settings, argv)
+
+
+if __name__ == "__main__":
+    print(default_help((), CliOptions(title="example")))

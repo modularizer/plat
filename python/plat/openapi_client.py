@@ -404,7 +404,7 @@ class _OpenAPIClientMixin:
                     for key, value in payload.items()
                     if key not in path_values and key not in query_values
                 }
-                if remaining:
+                if remaining or input_data is not None:
                     body_values = remaining
 
         return _replace_path_params(operation.path, path_values), query_values or None, body_values

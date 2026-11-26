@@ -1,6 +1,32 @@
 """plat — Python client, CLI, and server helpers for plat."""
 
+from typing import TYPE_CHECKING
+
 from .errors import HTTP_ERROR_TYPES
+
+if TYPE_CHECKING:
+    # Declared for type checkers only: the runtime resolves these lazily below, so
+    # importing plat never imports the CLI engine, a server or an HTTP client.
+    from .cli import CliCommand as CliCommand
+    from .cli import CliContext as CliContext
+    from .cli import CliCustomCommand as CliCustomCommand
+    from .cli import CliExtension as CliExtension
+    from .cli import CliIo as CliIo
+    from .cli import CliOptions as CliOptions
+    from .cli import CliParameter as CliParameter
+    from .cli import CliParsed as CliParsed
+    from .cli import CliUnknown as CliUnknown
+    from .cli import commands_from_spec as commands_from_spec
+    from .cli import commands_from_tools as commands_from_tools
+    from .cli import controller_operations as controller_operations
+    from .cli import default_help as default_help
+    from .cli import default_parse_args as default_parse_args
+    from .cli import name_words as name_words
+    from .cli import normalize_name as normalize_name
+    from .cli import resolve_command as resolve_command
+    from .cli import run_cli as run_cli
+    from .cli import run_controller_cli as run_controller_cli
+    from .cli import run_spec_cli as run_spec_cli
 
 __all__ = [
     "AsyncClient",
@@ -29,6 +55,26 @@ __all__ = [
     "PLATPromise",
     "PLATServer",
     "PLATServerOptions",
+    "CliCommand",
+    "CliContext",
+    "CliCustomCommand",
+    "CliExtension",
+    "CliIo",
+    "CliOptions",
+    "CliParameter",
+    "CliParsed",
+    "CliUnknown",
+    "commands_from_spec",
+    "commands_from_tools",
+    "controller_operations",
+    "default_help",
+    "default_parse_args",
+    "name_words",
+    "normalize_name",
+    "resolve_command",
+    "run_cli",
+    "run_controller_cli",
+    "run_spec_cli",
     "CSSAuthorityRecord",
     "CSSAuthorityKeyPair",
     "CSSAuthorityServer",
@@ -278,6 +324,74 @@ def __getattr__(name):
             "trust_on_first_use": trust_on_first_use,
             "verify_authority_record": verify_authority_record,
             "verify_server_identity": verify_server_identity,
+        }
+        return exports[name]
+    if name in {
+        "CliCommand",
+        "CliContext",
+        "CliCustomCommand",
+        "CliExtension",
+        "CliIo",
+        "CliOptions",
+        "CliParameter",
+        "CliParsed",
+        "CliUnknown",
+        "commands_from_spec",
+        "commands_from_tools",
+        "controller_operations",
+        "default_help",
+        "default_parse_args",
+        "name_words",
+        "normalize_name",
+        "resolve_command",
+        "run_cli",
+        "run_controller_cli",
+        "run_spec_cli",
+    }:
+        from .cli import (
+            CliCommand,
+            CliContext,
+            CliCustomCommand,
+            CliExtension,
+            CliIo,
+            CliOptions,
+            CliParameter,
+            CliParsed,
+            CliUnknown,
+            commands_from_spec,
+            commands_from_tools,
+            controller_operations,
+            default_help,
+            default_parse_args,
+            name_words,
+            normalize_name,
+            resolve_command,
+            run_cli,
+            run_controller_cli,
+            run_spec_cli,
+        )
+
+        exports = {
+            "CliCommand": CliCommand,
+            "CliContext": CliContext,
+            "CliCustomCommand": CliCustomCommand,
+            "CliExtension": CliExtension,
+            "CliIo": CliIo,
+            "CliOptions": CliOptions,
+            "CliParameter": CliParameter,
+            "CliParsed": CliParsed,
+            "CliUnknown": CliUnknown,
+            "commands_from_spec": commands_from_spec,
+            "commands_from_tools": commands_from_tools,
+            "controller_operations": controller_operations,
+            "default_help": default_help,
+            "default_parse_args": default_parse_args,
+            "name_words": name_words,
+            "normalize_name": normalize_name,
+            "resolve_command": resolve_command,
+            "run_cli": run_cli,
+            "run_controller_cli": run_controller_cli,
+            "run_spec_cli": run_spec_cli,
         }
         return exports[name]
     if name in {"PLATServer", "create_server", "discover_controller_classes"}:

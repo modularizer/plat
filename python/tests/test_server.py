@@ -24,6 +24,12 @@ class CreateInput(BaseModel):
     marker: Marker
 
 
+class TypedSearchInput(BaseModel):
+    query: dict[str, str]
+    page: int
+    format: str
+
+
 def ensure_server_runtime() -> None:
     required = ("fastapi", "starlette", "pydantic")
     missing = [name for name in required if importlib.util.find_spec(name) is None]
@@ -165,6 +171,21 @@ class DecoratorAndServerTests(unittest.TestCase):
             captured["input"],
             {"q": "apple", "limit": 5, "offset": 5},
         )
+
+    def test_declared_query_and_page_fields_survive_normalization(self) -> None:
+        @Controller()
+        class TypedSearchApi:
+            @POST()
+            def typedSearch(self, input: TypedSearchInput):
+                return input.model_dump()
+
+        server = create_server({"calls": None}, TypedSearchApi)
+        payload = {"query": {"query": "widget"}, "page": 2, "format": "json"}
+        result = invoke_route(
+            server, "/typedSearch", method="POST", body=json.dumps(payload).encode(),
+            headers=[(b"content-type", b"application/json")],
+        )
+        self.assertEqual(result, payload)
 
     def test_tools_endpoint_includes_metadata_and_filters(self) -> None:
         @Controller("orders")
