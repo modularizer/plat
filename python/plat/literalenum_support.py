@@ -67,7 +67,7 @@ def normalize_annotation(annotation: Any) -> Any:
         metadata = args[1:]
         from typing import Annotated
 
-        return Annotated.__class_getitem__((normalized_first, *metadata))
+        return Annotated[(normalized_first, *metadata)]
 
     normalized_args = tuple(normalize_annotation(arg) for arg in args)
 

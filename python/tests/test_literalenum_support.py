@@ -34,6 +34,21 @@ class LiteralEnumSupportTests(unittest.TestCase):
         self.assertEqual(get_args(normalized), ("red", "blue"))
 
     @unittest.skipUnless(importlib.util.find_spec("pydantic") is not None, "pydantic not installed")
+    def test_preserves_annotated_metadata_without_special_form_errors(self) -> None:
+        from typing import Annotated
+
+        from pydantic import BaseModel, Field
+
+        class Slot(BaseModel):
+            name: Annotated[str, Field(min_length=1)]
+
+        normalized = make_pydantic_annotation(Slot)
+        field = normalized.model_fields["name"]
+
+        self.assertIs(field.annotation, str)
+        self.assertTrue(field.metadata)
+
+    @unittest.skipUnless(importlib.util.find_spec("pydantic") is not None, "pydantic not installed")
     def test_normalizes_pydantic_models_that_reference_literal_enum(self) -> None:
         from pydantic import BaseModel
 

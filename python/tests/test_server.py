@@ -9,9 +9,19 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from plat import Controller, GET, RouteContext, create_server, discover_controller_classes
+from plat import Controller, GET, POST, RouteContext, create_server, discover_controller_classes
 from plat import HttpError, created
 from plat.cli_main import generate_openapi_from_source, write_openapi_spec
+from pydantic import BaseModel
+
+
+class Marker(BaseModel):
+    label: str
+
+
+class CreateInput(BaseModel):
+    name: str
+    marker: Marker
 
 
 def ensure_server_runtime() -> None:
@@ -96,6 +106,25 @@ class DecoratorAndServerTests(unittest.TestCase):
             {"method": "GET", "path": "/listInventory", "methodName": "listInventory"},
             server.routes,
         )
+
+    def test_post_operation_publishes_its_request_body(self) -> None:
+        @Controller("parts")
+        class PartsApi:
+            @POST()
+            def createPart(self, input: CreateInput, ctx: RouteContext):
+                return {"name": input.name}
+
+        server = create_server({"openapi": True})
+        server.register(PartsApi)
+        spec = server.get_app().openapi()
+        body = spec["paths"]["/createPart"]["post"]["requestBody"]
+
+        self.assertTrue(body["required"])
+        schema = body["content"]["application/json"]["schema"]
+        self.assertEqual(schema["$ref"].rsplit("/", 1)[-1], "CreateInput")
+        components = spec["components"]["schemas"]
+        self.assertIn("CreateInput", components)
+        self.assertIn("Marker", components)
 
     def test_decorated_methods_remain_plain_instance_methods(self) -> None:
         @Controller("orders")

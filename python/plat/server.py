@@ -173,6 +173,39 @@ def _get_module_controller_classes(module: ModuleType) -> list[type[Any]]:
     return controllers
 
 
+def _declare_request_body(
+    endpoint: Any, input_model: type[Any], request_class: type[Any], response_class: type[Any]
+) -> Any:
+    """Give FastAPI a body parameter so POST operations publish their input schema.
+
+    The handler still collects the raw request itself; the declared parameter exists so
+    OpenAPI generation resolves the model, including nested definitions, into components
+    and clients can build the same JSON body the endpoint reads.
+    """
+
+    async def endpoint_with_body(*args: Any, **kwargs: Any) -> Any:
+        request = kwargs["request"] if "request" in kwargs else args[-2]
+        response = kwargs["response"] if "response" in kwargs else args[-1]
+        return await endpoint(request, response)
+
+    endpoint_with_body.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        (
+            inspect.Parameter(
+                "body", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=input_model
+            ),
+            inspect.Parameter(
+                "request", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=request_class
+            ),
+            inspect.Parameter(
+                "response", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=response_class
+            ),
+        )
+    )
+    endpoint_with_body.__name__ = getattr(endpoint, "__name__", "endpoint")
+    endpoint_with_body.__doc__ = getattr(endpoint, "__doc__", None)
+    return endpoint_with_body
+
+
 class PLATServer:
     def __init__(self, options: PLATServerOptions | dict[str, Any] | None = None, *controller_classes: type[Any]):
         fastapi = _lazy_fastapi()
@@ -519,6 +552,15 @@ class PLATServer:
                 self.rpc_operations_by_route[f"{rpc_operation.method} {rpc_operation.path}"] = rpc_operation
 
                 endpoint = self._build_endpoint(bound_method, method_name, route_meta, meta, full_path)
+                if route_meta.input_model is not None and (
+                    route_meta.method or "GET"
+                ).upper() in {"POST", "PUT", "PATCH"}:
+                    endpoint = _declare_request_body(
+                        endpoint,
+                        route_meta.input_model,
+                        self._fastapi["Request"],
+                        self._fastapi["Response"],
+                    )
                 response_model = self._build_openapi_response_model(route_meta.output_model)
 
                 self.app.add_api_route(
