@@ -1423,7 +1423,7 @@ export class PLATServer {
             openapi: '3.1.0',
             info: {
                 title: 'plat API',
-                version: '0.17.1',
+                version: '0.17.2',
             },
             paths,
         }
