@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import os
 import sys
 import threading
 import time
+import warnings
 from glob import glob
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
-from typing import Any, get_type_hints
+from typing import Any, get_args, get_type_hints
 
 from .decorators import ROUTE_METADATA_KEY
 from .call_sessions import InMemoryCallSessionController
@@ -45,9 +47,20 @@ from .response_serialize import serialize_for_response
 from .rpc import DEFAULT_RPC_PATH
 from .rpc_protocol_plugin import create_rpc_protocol_plugin, RpcProtocolPluginOptions
 from .routing import generate_route_variants
+from .streams import SessionSocket, StreamRefused, refusal_payload
 from .file_queue_protocol_plugin import create_file_queue_protocol_plugin, FileQueueProtocolPluginOptions
 from .protocol_plugin import ServerHostContext, ServerTransportRuntime
 from .server_types import ControllerMeta, FileQueueOptions, RouteContext, RouteMeta, PLATServerOptions, WebRTCOptions
+from .static import FileResponse, HttpDocument, Redirect, ServedFile, StaticFolder, as_response
+
+DOCUMENT_RESPONSES = (HttpDocument, FileResponse, Redirect)
+
+
+def _answers_with_document(annotation: Any) -> bool:
+    """Report whether this return annotation is a document, a file or a redirect, or names one."""
+    if annotation in DOCUMENT_RESPONSES:
+        return True
+    return any(argument in DOCUMENT_RESPONSES for argument in get_args(annotation))
 from .tools import format_tool
 from .transports import CallEnvelope, ResolvedOperation
 from .authority_server import create_authority_server_controller
@@ -56,12 +69,50 @@ RESERVED_METHOD_NAMES = {"tools", "routes", "endpoints", "help", "openapi"}
 logger = get_logger("plat.server")
 
 
+class _FastAPISessionSocket:
+    """Adapt one FastAPI websocket to the socket protocol a controller sees."""
+
+    def __init__(self, websocket: Any) -> None:
+        """Wrap the transport object the server accepted."""
+        self.websocket = websocket
+        self.closed = False
+
+    async def send(self, payload: dict[str, Any]) -> None:
+        """Send one JSON payload to the connected client."""
+        await self.websocket.send_json(payload)
+
+    async def receive(self) -> dict[str, Any] | None:
+        """Read the next payload the client sent, or None when it was not an object."""
+        payload = await self.websocket.receive_json()
+        return payload if isinstance(payload, dict) else None
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        """Close the connection once, with the code and reason the client shows."""
+        if self.closed:
+            return
+        self.closed = True
+        await self.websocket.close(code=code, reason=reason)
+
+
+async def _close_stream(
+    socket: _FastAPISessionSocket,
+    payload: dict[str, Any] | None,
+    code: int,
+    reason: str,
+) -> None:
+    """Send a last payload when there is one, then close the stream."""
+    if payload is not None and not socket.closed:
+        await socket.send(payload)
+    await socket.close(code=code, reason=reason[:120])
+
+
 def _lazy_fastapi():
     try:
         from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
         from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import JSONResponse, PlainTextResponse
         from pydantic import BaseModel, RootModel, TypeAdapter
+        from starlette.websockets import WebSocketDisconnect
         import uvicorn
     except ImportError as exc:
         raise ImportError(
@@ -82,6 +133,7 @@ def _lazy_fastapi():
         "TypeAdapter": TypeAdapter,
         "uvicorn": uvicorn,
         "WebSocket": WebSocket,
+        "WebSocketDisconnect": WebSocketDisconnect,
     }
 
 
@@ -180,6 +232,23 @@ def _get_module_controller_classes(module: ModuleType) -> list[type[Any]]:
     return controllers
 
 
+def _schema_generation(generate: Any) -> Any:
+    """Wrap schema generation so pydantic's note about FastAPI's body alias stays out of the way.
+
+    FastAPI gives the declared body parameter a ``Field(alias="body")`` that pydantic ignores while
+    it builds the OpenAPI schema; the resulting ``UnsupportedFieldAttributeWarning`` says nothing
+    about the published schema, which carries the input model itself. A caller that promotes
+    warnings to errors would otherwise see every POST operation as unservable.
+    """
+
+    def openapi(*args: Any, **kwargs: Any) -> Any:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The 'alias' attribute with value 'body'")
+            return generate(*args, **kwargs)
+
+    return openapi
+
+
 def _declare_request_body(
     endpoint: Any, input_model: type[Any], request_class: type[Any], response_class: type[Any]
 ) -> Any:
@@ -213,6 +282,19 @@ def _declare_request_body(
     return endpoint_with_body
 
 
+def _respell_route(template: Any, path: str) -> Any:
+    """Copy an analyzed route to another spelling without analyzing its endpoint again.
+
+    Spellings of one operation have no path parameters and differ only in their path.
+    """
+    from starlette.routing import compile_path
+
+    route = copy.copy(template)
+    route.path = path
+    route.path_regex, route.path_format, route.param_convertors = compile_path(path)
+    return route
+
+
 class PLATServer:
     def __init__(self, options: PLATServerOptions | dict[str, Any] | None = None, *controller_classes: type[Any]):
         fastapi = _lazy_fastapi()
@@ -220,7 +302,12 @@ class PLATServer:
         self.options = self._coerce_options(options)
         self.logger = self.options.logger or logger
         self.routes: list[dict[str, str]] = []
-        self.tools: dict[str, dict[str, str]] = {}
+        self.stream_routes: list[dict[str, Any]] = []
+        self._runtime: Any | None = None
+        self._thread: threading.Thread | None = None
+        self._serving_origin: tuple[str, int] | None = None
+        self._tools: dict[str, dict[str, Any]] = {}
+        self._pending_tool_schemas: dict[str, RouteMeta] = {}
         self.rpc_operations_by_id: dict[str, dict[str, Any]] = {}
         self.rpc_operations_by_route: dict[str, dict[str, Any]] = {}
         self.registered_method_names: set[str] = set()
@@ -240,6 +327,9 @@ class PLATServer:
             redoc_url=redoc_url,
             openapi_url=openapi_url,
         )
+        self.app.openapi = _schema_generation(self.app.openapi)
+        for name, value in self.options.application_state.items():
+            setattr(self.app.state, name, value)
 
         self._setup_middleware()
         self._setup_documentation_routes()
@@ -496,6 +586,16 @@ class PLATServer:
         if mode == "rpc":
             ctx.rpc = call
 
+    @property
+    def tools(self) -> dict[str, dict[str, Any]]:
+        """Return tool metadata, building JSON schemas the first time they are read."""
+        while self._pending_tool_schemas:
+            name, route_meta = next(iter(self._pending_tool_schemas.items()))
+            self._tools[name]["input_schema"] = self._build_tool_input_schema(route_meta)
+            self._tools[name]["response_schema"] = self._build_tool_response_schema(route_meta)
+            self._pending_tool_schemas.pop(name, None)
+        return self._tools
+
     def register(self, *controller_classes: type[Any]) -> "PLATServer":
         for controller_class in controller_classes:
             meta = get_controller_meta(controller_class)
@@ -529,9 +629,35 @@ class PLATServer:
                         f'Duplicate operationId: method "{method_name}" is defined in multiple controllers.'
                     )
                 self.registered_method_names.add(method_name)
-
-                full_path = f"/{method_name}"
-                self.tools[method_name] = {
+                declared_path = route_meta.decorator_path
+                if declared_path is None:
+                    full_path = f"/{method_name}"
+                elif declared_path.startswith("/"):
+                    full_path = declared_path
+                else:
+                    full_path = f"/{declared_path}"
+                if route_meta.document_response:
+                    self.app.add_api_route(
+                        full_path,
+                        self._build_endpoint(
+                            bound_method, method_name, route_meta, meta, full_path
+                        ),
+                        methods=[route_meta.method or "GET"],
+                        include_in_schema=False,
+                    )
+                    continue
+                if (route_meta.method or "").upper() == "WEBSOCKET":
+                    self.app.add_api_websocket_route(
+                        full_path,
+                        self._build_stream_endpoint(
+                            bound_method, self._stream_input_model(bound_method)
+                        ),
+                        name=method_name,
+                    )
+                    self.stream_routes.append({"path": full_path, "methodName": method_name})
+                    continue
+                self._pending_tool_schemas[method_name] = route_meta
+                self._tools[method_name] = {
                     "name": method_name,
                     "summary": route_meta.summary,
                     "description": route_meta.description or f"{(route_meta.method or 'GET').upper()} {full_path}",
@@ -544,8 +670,6 @@ class PLATServer:
                     "safe": route_meta.opts.get("safe") if isinstance(route_meta.opts, dict) and "safe" in route_meta.opts else (route_meta.method or "GET").upper() in {"GET", "HEAD"},
                     "idempotent": route_meta.opts.get("idempotent") if isinstance(route_meta.opts, dict) and "idempotent" in route_meta.opts else (route_meta.method or "GET").upper() in {"GET", "HEAD", "PUT", "DELETE"},
                     "longRunning": bool(route_meta.opts.get("longRunning")) if isinstance(route_meta.opts, dict) else False,
-                    "input_schema": self._build_tool_input_schema(route_meta),
-                    "response_schema": self._build_tool_response_schema(route_meta),
                 }
                 rpc_operation = ResolvedOperation(
                     method=route_meta.method or "GET",
@@ -581,8 +705,17 @@ class PLATServer:
                     tags=[controller_tag],
                 )
 
-                for variant in generate_route_variants(method_name, route_meta.method or "GET"):
+                analyzed: dict[str, Any] = {}
+                for variant in (
+                    ()
+                    if route_meta.decorator_path is not None
+                    else generate_route_variants(method_name, route_meta.method or "GET")
+                ):
                     if variant["path"] == full_path and variant["method"] == (route_meta.method or "GET"):
+                        continue
+                    template = analyzed.get(variant["method"])
+                    if template is not None:
+                        self.app.router.routes.append(_respell_route(template, variant["path"]))
                         continue
                     self.app.add_api_route(
                         variant["path"],
@@ -590,6 +723,7 @@ class PLATServer:
                         methods=[variant["method"]],
                         include_in_schema=False,
                     )
+                    analyzed[variant["method"]] = self.app.router.routes[-1]
 
                 self.routes.append(
                     {
@@ -599,7 +733,72 @@ class PLATServer:
                     }
                 )
 
+            self._register_static_folders(controller_class)
+
         return self
+
+    def _register_static_folders(self, controller_class: type[Any]) -> None:
+        """Serve every static folder this controller declares, outside the operation table."""
+        for attribute_name in dir(controller_class):
+            declared = getattr(controller_class, attribute_name, None)
+            if not isinstance(declared, StaticFolder):
+                continue
+            if declared.prefix is not None:
+                prefix = declared.prefix
+            else:
+                prefix = "" if attribute_name == "root" else f"/{attribute_name}"
+            self._serve_static_folder(declared, prefix)
+
+    def _serve_static_folder(self, folder: StaticFolder, prefix: str) -> None:
+        """Add this folder's file routes and the page addresses it declares."""
+        Response = self._fastapi["Response"]
+
+        async def serve(path: str = "") -> Any:
+            found = folder.resolve(path)
+            if found is None:
+                return Response(status_code=404, content="Not found", media_type="text/plain")
+            return self._served_response(folder, found)
+
+        async def serve_page() -> Any:
+            page = folder.page()
+            if page is None:
+                return Response(
+                    status_code=404, content="Not found", media_type="text/plain"
+                )
+            return self._served_response(folder, page)
+
+        for page in folder.pages:
+            self.app.add_api_route(page, serve_page, methods=["GET"], include_in_schema=False)
+        for route_path in (prefix or "/", f"{prefix}/{{path:path}}"):
+            self.app.add_api_route(route_path, serve, methods=["GET"], include_in_schema=False)
+
+    def _served_response(self, folder: StaticFolder, found: ServedFile) -> Any:
+        """Answer one resolved file, applying the folder's cache policy and page rewrite."""
+        headers: dict[str, str] = {}
+        if folder.cache_control is not None:
+            headers["Cache-Control"] = folder.cache_control
+        elif folder.max_age is not None:
+            headers["Cache-Control"] = f"public, max-age={folder.max_age}"
+        payload = found.path.read_bytes()
+        if folder.transform is not None and found.media_type.startswith("text/html"):
+            document = folder.transform(payload.decode("utf-8"), found.path)
+            return as_response(
+                HttpDocument(
+                    document.content,
+                    document.media_type,
+                    status_code=document.status_code,
+                    headers={**headers, **dict(document.headers)},
+                )
+            )
+        return as_response(
+            HttpDocument(payload, found.media_type, headers=headers)
+        )
+
+    def _document_response(self, value: Any) -> Any | None:
+        """Return a plain response when a controller answers with a document or a file."""
+        if isinstance(value, DOCUMENT_RESPONSES):
+            return as_response(value)
+        return None
 
     def register_glob(self, *patterns: str, root: str | Path | None = None) -> "PLATServer":
         controllers = discover_controller_classes(*patterns, root=root)
@@ -612,6 +811,110 @@ class PLATServer:
         return self.app
 
     def listen(self, port: int | None = None, host: str | None = None) -> "PLATServer":
+        final_host, final_port = self._prepare_listen(port, host)
+        self._serving_origin = (final_host, final_port)
+        try:
+            self._run_runtime()
+        finally:
+            self._serving_origin = None
+        return self
+
+    def serve_in_background(
+        self,
+        port: int | None = None,
+        host: str | None = None,
+        *,
+        ready_timeout: float = 10.0,
+    ) -> "PLATServer":
+        """Serve on a daemon thread and return once the socket accepts connections."""
+        if self._thread is not None and self._thread.is_alive():
+            raise RuntimeError("This PLAT server is already serving")
+        final_host, final_port = self._prepare_listen(port, host)
+        self._serving_origin = (final_host, final_port)
+        self._thread = threading.Thread(
+            target=self._run_runtime, name="plat-server", daemon=True
+        )
+        self._thread.start()
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            runtime = self._runtime
+            if runtime is not None and getattr(runtime, "started", False):
+                return self
+            if not self._thread.is_alive():
+                self._thread = None
+                self._serving_origin = None
+                raise RuntimeError(
+                    f"PLAT server stopped before serving on {final_host}:{final_port}"
+                )
+            time.sleep(0.01)
+        self.stop(timeout=ready_timeout)
+        raise TimeoutError(
+            f"PLAT server did not start within {ready_timeout:g} seconds"
+        )
+
+    @property
+    def serving(self) -> bool:
+        """Report whether a background server is bound and accepting requests."""
+        return (
+            self._thread is not None
+            and self._thread.is_alive()
+            and bool(getattr(self._runtime, "started", False))
+        )
+
+    def stop(self, *, timeout: float = 10.0) -> "PLATServer":
+        """Stop a background server and return once its thread has ended."""
+        runtime = self._runtime
+        thread = self._thread
+        if runtime is not None:
+            runtime.should_exit = True
+        if thread is not None:
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                raise TimeoutError(
+                    f"PLAT server did not stop within {timeout:g} seconds"
+                )
+        self._thread = None
+        self._runtime = None
+        self._serving_origin = None
+        return self
+
+    def _run_runtime(self) -> None:
+        """Run the prepared uvicorn server and report the stop hook when it ends."""
+        runtime = self._runtime
+        if runtime is None:
+            raise RuntimeError("The PLAT server runtime was not created")
+        try:
+            runtime.run()
+        finally:
+            if self._serving_origin is not None:
+                self._run_stop_hook(*self._serving_origin)
+
+    def _run_start_hook(self, host: str, port: int) -> None:
+        """Report the origin once the socket is bound, waiting for an async hook."""
+        if self.options.on_start is not None:
+            maybe = self.options.on_start({
+                "protocol": self.options.protocol,
+                "host": host,
+                "port": port,
+            })
+            if inspect.isawaitable(maybe):
+                asyncio.run(maybe)
+
+    def _run_stop_hook(self, host: str, port: int) -> None:
+        """Report the stopped origin, waiting for an async hook."""
+        if self.options.on_stop is not None:
+            maybe = self.options.on_stop({
+                "protocol": self.options.protocol,
+                "host": host,
+                "port": port,
+            })
+            if inspect.isawaitable(maybe):
+                asyncio.run(maybe)
+
+    def _prepare_listen(
+        self, port: int | None, host: str | None
+    ) -> tuple[str, int]:
+        """Create the transport runtime and the uvicorn server without serving yet."""
         final_port = port or self.options.port
         final_host = host or self.options.host
         transport_runtime = self.create_transport_runtime()
@@ -654,26 +957,10 @@ class PLATServer:
                 plugin.attach(transport_runtime, host_context)
             plugin.start(transport_runtime)
         self._print_startup_message(final_host, final_port)
-        if self.options.on_start is not None:
-            maybe = self.options.on_start({
-                "protocol": self.options.protocol,
-                "host": final_host,
-                "port": final_port,
-            })
-            if inspect.isawaitable(maybe):
-                asyncio.run(maybe)
-        try:
-            self._fastapi["uvicorn"].run(self.app, host=final_host, port=final_port)
-        finally:
-            if self.options.on_stop is not None:
-                maybe = self.options.on_stop({
-                    "protocol": self.options.protocol,
-                    "host": final_host,
-                    "port": final_port,
-                })
-                if inspect.isawaitable(maybe):
-                    asyncio.run(maybe)
-        return self
+        self._run_start_hook(final_host, final_port)
+        uvicorn = self._fastapi["uvicorn"]
+        self._runtime = uvicorn.Server(uvicorn.Config(self.app, host=final_host, port=final_port))
+        return final_host, final_port
 
     def _process_file_queue_once(self) -> None:
         if self._file_queue_plugin is None:
@@ -746,7 +1033,11 @@ class PLATServer:
             resolve_operation=self._resolve_operation,
             dispatch=self._dispatch_transport_call,
             normalize_input=lambda input_data: dict(input_data),
-            serialize_value=lambda value: serialize_for_response(value, self.options.output_serializers),
+            serialize_value=lambda value: (
+                value
+                if isinstance(value, DOCUMENT_RESPONSES)
+                else serialize_for_response(value, self.options.output_serializers)
+            ),
             create_call_context=self._create_call_context,
             create_envelope=self._create_envelope,
         )
@@ -799,6 +1090,73 @@ class PLATServer:
             allow_help=allow_help,
             help_requested=help_requested,
         )
+
+    def _stream_input_model(self, method_fn: Any) -> Any:
+        """Return the model a stream route reads its subscription from, if it declares one."""
+        signature = inspect.signature(method_fn)
+        module = sys.modules.get(getattr(method_fn, "__module__", ""))
+        try:
+            hints = get_type_hints(
+                method_fn,
+                globalns=vars(module) if module is not None else None,
+                include_extras=True,
+            )
+        except Exception:
+            hints = {}
+        for name, param in signature.parameters.items():
+            if name == "self":
+                continue
+            annotation = hints.get(name, param.annotation)
+            if annotation is SessionSocket or name in {"ctx", "context"}:
+                continue
+            if self._is_pydantic_model(annotation):
+                return annotation
+        return None
+
+    def _build_stream_endpoint(self, bound_method: Any, request_model: Any):
+        """Build the socket handler a stream route pushes typed payloads through.
+
+        The controller is called with the socket first and its declared request model second;
+        a refusal before any payload is sent as a typed message so the client can show the
+        sentence instead of a bare close code.
+        """
+        WebSocketDisconnect = self._fastapi["WebSocketDisconnect"]
+
+        async def endpoint(websocket):
+            await websocket.accept()
+            socket = _FastAPISessionSocket(websocket)
+            try:
+                request = self._stream_request(websocket, request_model)
+                result = bound_method(socket) if request is None else bound_method(socket, request)
+                if inspect.isawaitable(result):
+                    await result
+            except StreamRefused as refused:
+                await _close_stream(socket, refusal_payload(str(refused)), refused.code, str(refused))
+            except WebSocketDisconnect:
+                return
+            except ValueError as invalid:
+                await _close_stream(socket, refusal_payload(str(invalid)), 1008, str(invalid))
+            else:
+                await _close_stream(socket, None, 1000, "")
+
+        # The transport annotation is the only one FastAPI may see, so the server hands the
+        # endpoint its socket instead of looking for a request field of that name.
+        endpoint.__annotations__ = {"websocket": self._fastapi["WebSocket"]}
+        return endpoint
+
+    def _stream_request(self, websocket: Any, model: Any) -> Any:
+        """Validate one subscription's query parameters into the model the route declares."""
+        if model is None:
+            return None
+        raw = normalize_parameters(
+            dict(websocket.query_params),
+            self.options.param_coercions,
+            self.options.dis_allowed_params,
+            model,
+        )
+        if hasattr(model, "model_validate"):
+            return model.model_validate(raw)
+        return raw
 
     def _build_endpoint(
         self,
@@ -967,6 +1325,13 @@ class PLATServer:
                     headers = dict(http_response.headers)
                     for key, value in response.headers.items():
                         headers.setdefault(key, value)
+                    if http_response.media_type is not None:
+                        return Response(
+                            status_code=http_response.status_code,
+                            content=http_response.body,
+                            headers=headers,
+                            media_type=http_response.media_type,
+                        )
                     return JSONResponse(status_code=http_response.status_code, content=http_response.body, headers=headers)
 
                 result = execution["result"]
@@ -976,6 +1341,9 @@ class PLATServer:
                     maybe = self.options.on_response(request, response, status_code, result)
                     if inspect.isawaitable(maybe):
                         await maybe
+                document = self._document_response(result)
+                if document is not None:
+                    return document
                 return result
             except HTTPException:
                 raise
@@ -1242,11 +1610,13 @@ class PLATServer:
             break
         return_annotation = resolved_hints.get("return", signature.return_annotation)
 
+        if _answers_with_document(return_annotation):
+            route_meta.document_response = True
         if input_param:
             input_annotation = resolved_hints.get(input_param.name, input_param.annotation)
             if input_annotation is not inspect.Signature.empty:
                 route_meta.input_model = make_pydantic_annotation(input_annotation)
-        if return_annotation is not inspect.Signature.empty:
+        if return_annotation is not inspect.Signature.empty and not route_meta.document_response:
             route_meta.output_model = make_pydantic_annotation(return_annotation)
 
         doc = inspect.getdoc(method_fn) or ""
@@ -1270,11 +1640,15 @@ class PLATServer:
             return {"type": "object", "properties": {}, "required": []}
         if hasattr(input_model, "model_json_schema"):
             schema = input_model.model_json_schema()
-            return {
+            built = {
                 "type": "object",
                 "properties": schema.get("properties", {}),
                 "required": schema.get("required", []),
             }
+            if "$defs" in schema:
+                # Nested models are referred to by name, so a caller needs their definitions.
+                built["$defs"] = schema["$defs"]
+            return built
         return {"type": "object", "properties": {}, "required": []}
 
     def _build_tool_response_schema(self, route_meta: RouteMeta) -> dict[str, Any] | None:
@@ -1317,6 +1691,8 @@ class PLATServer:
         return adapter.validate_python(input_data)
 
     def _coerce_output(self, value: Any, annotation: Any) -> Any:
+        if isinstance(value, DOCUMENT_RESPONSES):
+            return value
         if annotation in {None, inspect.Signature.empty, Any}:
             return serialize_for_response(value, self.options.output_serializers)
         annotation = self._prepare_annotation(annotation)
@@ -1351,7 +1727,7 @@ class PLATServer:
 
     def _is_context_parameter(self, param: inspect.Parameter) -> bool:
         annotation = param.annotation
-        if annotation is RouteContext:
+        if annotation is RouteContext or annotation is SessionSocket:
             return True
         return param.name in {"ctx", "context"}
 

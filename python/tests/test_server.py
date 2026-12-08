@@ -24,6 +24,10 @@ class CreateInput(BaseModel):
     marker: Marker
 
 
+class RespelledInput(BaseModel):
+    amount: int
+
+
 class TypedSearchInput(BaseModel):
     query: dict[str, str]
     page: int
@@ -497,3 +501,30 @@ class DecoratorAndServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.body, b'{"id":"item-1"}')
+
+
+def test_route_spellings_share_one_analysis_and_tool_schemas_are_deferred():
+    from plat import Controller, POST
+    from plat.server import create_server
+
+    @Controller()
+    class RespellApi:
+        @POST()
+        def addOneMore(self, input: RespelledInput) -> RespelledInput:
+            """Add one."""
+            return RespelledInput(amount=input.amount + 1)
+
+    server = create_server({}, RespellApi)
+    assert "addOneMore" in server._pending_tool_schemas
+    assert server.tools["addOneMore"]["input_schema"]["required"] == ["amount"]
+    assert not server._pending_tool_schemas
+
+    from fastapi.testclient import TestClient
+
+    client = TestClient(server.get_app())
+    for path in ("/add_one_more", "/addOneMore", "/add-one-more"):
+        response = client.post(path, json={"amount": 1})
+        assert response.status_code == 200, path
+        assert response.json() == {"amount": 2}
+    assert list(server.get_app().openapi()["paths"]).count("/addOneMore") == 1
+    assert "/add_one_more" not in server.get_app().openapi()["paths"]

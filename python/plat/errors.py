@@ -10,6 +10,7 @@ class HttpResponse(Exception):
     status_code: int
     body: Any = None
     headers: dict[str, str] = field(default_factory=dict)
+    media_type: str | None = None
 
     def __post_init__(self) -> None:
         super().__init__(f"HTTP {self.status_code}")

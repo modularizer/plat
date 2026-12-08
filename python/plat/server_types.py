@@ -9,6 +9,8 @@ from .call_sessions import InMemoryCallSessionController
 
 AuthMode = str
 HttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+StreamMethod = Literal["WEBSOCKET"]
+RouteMethod = HttpMethod | StreamMethod
 ErrorExposure = Literal["none", "message", "full"]
 InputCoercer = Callable[[Any], Any]
 OutputSerializer = Callable[[Any], Any]
@@ -23,7 +25,7 @@ HttpMiddleware = Callable[[Any, Any], Any]
 @dataclass
 class RouteMeta:
     name: str
-    method: HttpMethod | None = None
+    method: RouteMethod | None = None
     path: str | None = None
     decorator_path: str | None = None
     auth: AuthMode | None = None
@@ -32,6 +34,7 @@ class RouteMeta:
     opts: dict[str, Any] | None = None
     input_model: Any = None
     output_model: Any = None
+    document_response: bool = False
 
 
 @dataclass
@@ -115,6 +118,8 @@ class PLATServerOptions:
     on_start: LifecycleHook | None = None
     on_stop: LifecycleHook | None = None
     middlewares: list[HttpMiddleware] = field(default_factory=list)
+    application_state: dict[str, object] = field(default_factory=dict)
+    """Attach these values to ``app.state`` so operations can read the services they need."""
     port: int = 3000
     host: str = "localhost"
     protocol: str = "http"

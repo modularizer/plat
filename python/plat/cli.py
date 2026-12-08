@@ -244,7 +244,9 @@ def _dashed_flag(name: str) -> str:
     return name.replace("_", "-")
 
 
-def default_parse_args(argv: Sequence[str], command: CliCommand | None = None) -> CliParsed:
+def default_parse_args(
+    argv: Sequence[str], command: CliCommand | None = None
+) -> CliParsed:
     """Read `--key=value`, `--key value`, declared switches and bare words.
 
     Only a declared value flag takes the next word as its value; a declared switch, an
@@ -253,7 +255,9 @@ def default_parse_args(argv: Sequence[str], command: CliCommand | None = None) -
     selects the output.
     """
     params = command.params if command is not None else ()
-    value_flags = {_camel_flag(parameter.name) for parameter in params if parameter.takes_value}
+    value_flags = {
+        _camel_flag(parameter.name) for parameter in params if parameter.takes_value
+    }
     values: dict[str, object] = {}
     words: list[str] = []
     output_format = ""
@@ -276,7 +280,11 @@ def default_parse_args(argv: Sequence[str], command: CliCommand | None = None) -
                 output_format = ""
                 continue
             following = argv[position] if position < len(argv) else None
-            if _camel_flag(key) in value_flags and following and _is_name_token(following):
+            if (
+                _camel_flag(key) in value_flags
+                and following
+                and _is_name_token(following)
+            ):
                 values[_camel_flag(key)] = _coerce_flag_value(following)
                 position += 1
                 continue
@@ -288,8 +296,8 @@ def default_parse_args(argv: Sequence[str], command: CliCommand | None = None) -
 
 def _apply_positional(
     values: dict[str, object], params: Sequence[str], words: Sequence[str]
-) -> None:
-    """Fill declared parameters from bare words; the last one takes every remaining word."""
+) -> tuple[str, ...]:
+    """Fill declared parameters from bare words and return the words nothing claimed."""
     remaining = list(words)
     for position, param in enumerate(params):
         if param in values or not remaining:
@@ -299,6 +307,7 @@ def _apply_positional(
             remaining.clear()
             continue
         values[param] = remaining.pop(0)
+    return tuple(remaining)
 
 
 # ── formatters ──────────────────────────────────────────────
@@ -386,7 +395,8 @@ def format_human(data: object, indent: int = 0) -> str:
         if not data:
             return f"{pad}(empty)"
         return "\n".join(
-            f"{pad}{i}. {format_human(item, 0).lstrip()}" for i, item in enumerate(data, 1)
+            f"{pad}{i}. {format_human(item, 0).lstrip()}"
+            for i, item in enumerate(data, 1)
         )
     lines = []
     for k, v in data.items():
@@ -423,7 +433,8 @@ def format_table(data: object) -> str:
     ]
     cols = list(dict.fromkeys(key for row in flat_rows for key in row))
     widths = {
-        col: max([len(col), *(len(row.get(col, "")) for row in flat_rows)]) for col in cols
+        col: max([len(col), *(len(row.get(col, "")) for row in flat_rows)])
+        for col in cols
     }
 
     def trunc(text: str, width: int) -> str:
@@ -433,10 +444,14 @@ def format_table(data: object) -> str:
         return left + middle.join(HORIZONTAL * (widths[c] + 2) for c in cols) + right
 
     def cells(values: Mapping[str, str]) -> str:
-        return VERTICAL + VERTICAL.join(
-            " " + trunc(values.get(col, ""), widths[col]).ljust(widths[col]) + " "
-            for col in cols
-        ) + VERTICAL
+        return (
+            VERTICAL
+            + VERTICAL.join(
+                " " + trunc(values.get(col, ""), widths[col]).ljust(widths[col]) + " "
+                for col in cols
+            )
+            + VERTICAL
+        )
 
     lines = [
         border(TOP_LEFT, TOP_MID, TOP_RIGHT),
@@ -482,6 +497,9 @@ def format_csv(data: object) -> str:
     return buffer.getvalue().rstrip()
 
 
+MAXIMUM_LISTED_VERBS = 6
+"""Lists more than this many verbs by their count instead of by name."""
+
 DEFAULT_FORMATTERS: Mapping[str, Formatter] = {
     "json": format_json,
     "yaml": format_yaml,
@@ -500,7 +518,9 @@ def output(data: object, fmt: str) -> None:
 # ── the engine ─────────────────────────────────────────────
 
 
-def _render_params(params: Sequence[CliParameter], positional: Sequence[str] = ()) -> str:
+def _render_params(
+    params: Sequence[CliParameter], positional: Sequence[str] = ()
+) -> str:
     """Render one command's flags, marking the optional ones and the filled-by-word ones."""
     return " ".join(
         f"--{param.name}" if param.required else f"[--{param.name}]"
@@ -548,11 +568,65 @@ def default_help(commands: Sequence[CliCommand], options: CliOptions) -> str:
     return "\n".join(lines)
 
 
-def _unknown_message(first: str, reason: str, candidates: tuple[str, ...]) -> str:
-    """Name the words that failed and the closest declared commands."""
+def _lowered(message: str) -> str:
+    """Start a pydantic sentence in lower case without damaging an acronym."""
+    if len(message) > 1 and message[0].isupper() and message[1].islower():
+        return message[0].lower() + message[1:]
+    return message
+
+
+def refusal_line(error: BaseException) -> str:
+    """Sum up a contract refusal as one sentence naming each flag a caller can fix."""
+    from pydantic import ValidationError
+
+    if not isinstance(error, ValidationError):
+        return str(error).strip() or error.__class__.__name__
+    reasons: list[str] = []
+    for item in error.errors():
+        loc = item.get("loc") or ()
+        field = next((str(part) for part in reversed(loc) if isinstance(part, str)), "")
+        flag = f"--{field.replace('_', '-')}" if field else "the input"
+        kind = str(item.get("type", ""))
+        if kind == "extra_forbidden":
+            reasons.append(f"{flag} is not an option here")
+        elif kind == "missing":
+            reasons.append(f"{flag} is required")
+        else:
+            reasons.append(f"{flag}: {_lowered(str(item.get('msg', 'is not usable')))}")
+    return "; ".join(reasons)
+
+
+def command_word(title: str) -> str:
+    """Return the console word a title names, without the program or the ``CLI`` suffix."""
+    words = [word for word in title.split() if word not in {"CLI", "cli"}]
+    if words and words[0] in {"pyg", "plat"}:
+        words = words[1:]
+    return " ".join(words) or "this command"
+
+
+def _join_words(words: Sequence[str]) -> str:
+    """Join the words of one small list the way a sentence reads."""
+    if len(words) == 1:
+        return words[0]
+    return f"{', '.join(words[:-1])} or {words[-1]}"
+
+
+def _unknown_message(
+    first: str,
+    reason: str,
+    candidates: tuple[str, ...],
+    *,
+    command: str = "this command",
+    verbs: tuple[str, ...] = (),
+) -> str:
+    """Name the words that failed, the command they were given to and the verbs it has."""
     if reason == "ambiguous":
         return f"Ambiguous command: {first}. Could be: {', '.join(candidates)}."
-    return f"Unknown command: {first}. Run with --help for available commands."
+    if 1 <= len(verbs) <= MAXIMUM_LISTED_VERBS:
+        return f"{command}: {first} is not an action; use {_join_words(verbs)}"
+    if len(verbs) > MAXIMUM_LISTED_VERBS:
+        return f"{command}: {first} is not an action; --help lists the {len(verbs)} it has"
+    return f"{command}: {first} is not an action; --help lists what it does"
 
 
 def run_cli(
@@ -577,7 +651,11 @@ def run_cli(
         log(render_help(tuple(commands), options))
         return 0
 
-    declared = (*options.commands, *options.aliases, *(command.name for command in commands))
+    declared = (
+        *options.commands,
+        *options.aliases,
+        *(command.name for command in commands),
+    )
     operation_names = {command.name for command in commands}
     resolved = resolve_command(declared, arguments)
     if resolved.matched:
@@ -599,7 +677,15 @@ def run_cli(
         )
         if options.on_unknown is not None and options.on_unknown(report, fallback):
             return 0
-        error(_unknown_message(arguments[0], resolved.reason, resolved.candidates))
+        error(
+            _unknown_message(
+                arguments[0],
+                resolved.reason,
+                resolved.candidates,
+                command=command_word(options.title),
+                verbs=tuple(sorted(dict.fromkeys(declared))),
+            )
+        )
         return 1
 
     name = options.aliases.get(str(resolved.name), str(resolved.name))
@@ -617,7 +703,10 @@ def run_cli(
         spec = CliCommand(
             name=name,
             summary=command.summary,
-            params=(*command.params, *(extension.params if extension is not None else ())),
+            params=(
+                *command.params,
+                *(extension.params if extension is not None else ()),
+            ),
         )
     else:
         spec = None
@@ -629,7 +718,22 @@ def run_cli(
         positional = extension.positional
     else:
         positional = options.positional.get(name, ())
-    _apply_positional(values, positional, parsed.words)
+    leftover = _apply_positional(values, positional, parsed.words)
+    if leftover:
+        error(
+            f"{name}: {leftover[0]} is not an option or a value here; "
+            "--help lists the ones it has"
+        )
+        return 1
+    allowed = {
+        name.replace("-", "_")
+        for name in (*[parameter.name for parameter in spec.params], *positional)
+    }
+    undeclared = sorted(set(values) - allowed) if spec else []
+    if undeclared:
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in undeclared)
+        error(f"{name}: {flags} is not an option here; --help lists the ones it has")
+        return 1
 
     def call_operation(override: Mapping[str, object] | None = None) -> object:
         """Run the declared operation with the caller's input and the engine transport."""
@@ -637,7 +741,9 @@ def run_cli(
             raise ValueError(f"{name} has no declared operation to run")
         if options.call is None:
             raise ValueError(f"{name} needs a transport: pass CliOptions.call")
-        return options.call(command, dict(values if override is None else override), context)
+        return options.call(
+            command, dict(values if override is None else override), context
+        )
 
     context = CliContext(
         argv=rest,
@@ -659,12 +765,13 @@ def run_cli(
         else:
             result = None
     except Exception as exc:  # noqa: BLE001 - the CLI boundary reports any failure as one line
-        message = str(exc).strip() or exc.__class__.__name__
-        error(f"{name}: {message}")
+        error(f"{name}: {refusal_line(exc)}")
         return 1
     if result is None:
         return 0
-    formatter = options.formatters.get(context.format) or DEFAULT_FORMATTERS.get(context.format)
+    formatter = options.formatters.get(context.format) or DEFAULT_FORMATTERS.get(
+        context.format
+    )
     if formatter is None:
         available = ", ".join((*DEFAULT_FORMATTERS, *options.formatters))
         error(f"{name}: unknown format {context.format}; available: {available}")
@@ -693,7 +800,9 @@ def commands_from_spec(spec: Mapping[str, Any]) -> tuple[CliCommand, ...]:
             params: list[CliParameter] = []
             for param in operation.get("parameters") or ():
                 if isinstance(param, Mapping) and isinstance(param.get("name"), str):
-                    params.append(CliParameter(param["name"], bool(param.get("required"))))
+                    params.append(
+                        CliParameter(param["name"], bool(param.get("required")))
+                    )
             body = ((operation.get("requestBody") or {}).get("content") or {}).get(
                 "application/json"
             ) or {}
@@ -717,7 +826,9 @@ def commands_from_spec(spec: Mapping[str, Any]) -> tuple[CliCommand, ...]:
     return tuple(commands)
 
 
-def commands_from_tools(tools: Mapping[str, Mapping[str, Any]]) -> tuple[CliCommand, ...]:
+def commands_from_tools(
+    tools: Mapping[str, Mapping[str, Any]],
+) -> tuple[CliCommand, ...]:
     """Describe every operation a PLAT server registered as one command."""
     commands: list[CliCommand] = []
     for tool_name, tool in tools.items():
@@ -762,7 +873,9 @@ def request_spec_command(
     )
     client = create_openapi_client(spec, base_url=base_url)
     return client.call_route(
-        command["method"], _replace_path_params(command["path"], input_data), dict(input_data)
+        command["method"],
+        _replace_path_params(command["path"], input_data),
+        dict(input_data),
     )
 
 
@@ -819,7 +932,13 @@ def controller_operations(
     from .server import create_server
 
     server = create_server(
-        {"openapi": False, "swagger": False, "redoc": False, "rpc": False, "calls": None},
+        {
+            "openapi": False,
+            "swagger": False,
+            "redoc": False,
+            "rpc": False,
+            "calls": None,
+        },
         *controller_classes,
     )
 

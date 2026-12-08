@@ -41,6 +41,22 @@ class DiscoveryApi:
         return {"answer": input.question}
 
 
+class _RequiredFlag(BaseModel):
+    """Declare one field so a refused answer has a flag to name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    budget: int
+
+
+class _NoExtraFields(BaseModel):
+    """Accept one field and refuse everything else, so a stray flag has a name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str
+
+
 def _io() -> tuple[CliIo, list[str], list[str]]:
     printed: list[str] = []
     errors: list[str] = []
@@ -195,7 +211,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(printed, ["configure x"])
         plain = CliOptions(io=io, commands={"how": CliCustomCommand(handler=lambda context: None)})
         self.assertEqual(run_cli((), plain, ["nowhere"]), 1)
-        self.assertIn("Unknown command: nowhere", errors[-1])
+        self.assertIn("nowhere is not an action", errors[-1])
+        self.assertIn("how", errors[-1])
         ambiguous = CliOptions(
             io=io,
             commands={
@@ -205,6 +222,96 @@ class DispatchTests(unittest.TestCase):
         )
         self.assertEqual(run_cli((), ambiguous, ["run", "clone", "feed"]), 1)
         self.assertIn("Ambiguous command", errors[-1])
+
+    def test_a_word_nothing_claims_is_refused(self) -> None:
+        """A bare word the command declares no place for is named instead of dropped."""
+        io, _printed, errors = _io()
+        seen: list[dict[str, object]] = []
+        options = CliOptions(
+            io=io,
+            commands={
+                "read": CliCustomCommand(
+                    handler=lambda context: seen.append(dict(context.input)),
+                    params=(CliParameter("file", help="the file to read"),),
+                )
+            },
+            title="pyg reader",
+        )
+
+        self.assertEqual(run_cli((), options, ["read", "--file=one.txt", "extra"]), 1)
+
+        self.assertEqual(
+            errors[-1], "read: extra is not an option or a value here; --help lists the ones it has"
+        )
+        self.assertEqual(seen, [])
+
+    def test_a_declared_positional_still_takes_its_word(self) -> None:
+        """A declared positional consumes the bare word and the command runs."""
+        io, _printed, errors = _io()
+        seen: list[dict[str, object]] = []
+        options = CliOptions(
+            io=io,
+            commands={
+                "read": CliCustomCommand(
+                    handler=lambda context: seen.append(dict(context.input)),
+                    positional=("file",),
+                )
+            },
+            title="pyg reader",
+        )
+
+        self.assertEqual(run_cli((), options, ["read", "one.txt"]), 0)
+
+        self.assertEqual(seen, [{"file": "one.txt"}])
+        self.assertEqual(errors, [])
+
+    def test_an_unknown_verb_names_its_command_and_the_verbs_it_has(self) -> None:
+        """A mistyped verb says which command it was given to and what that command does."""
+        io, _printed, errors = _io()
+        options = CliOptions(
+            io=io,
+            commands={
+                "gather": CliCustomCommand(handler=lambda context: None),
+                "list": CliCustomCommand(handler=lambda context: None),
+                "withdraw": CliCustomCommand(handler=lambda context: None),
+            },
+            title="pyg evidence",
+        )
+
+        self.assertEqual(run_cli((), options, ["nonsense"]), 1)
+
+        self.assertEqual(
+            errors[-1], "evidence: nonsense is not an action; use gather, list or withdraw"
+        )
+
+    def test_many_verbs_are_counted_and_a_lone_one_is_named(self) -> None:
+        """A long verb table is counted, one verb is named, and none points at the help."""
+        io, _printed, errors = _io()
+        many = CliOptions(
+            io=io,
+            commands={
+                f"verb{index}": CliCustomCommand(handler=lambda context: None)
+                for index in range(8)
+            },
+            title="pyg many",
+        )
+        lone = CliOptions(
+            io=io,
+            commands={"only": CliCustomCommand(handler=lambda context: None)},
+            title="pyg lonely",
+        )
+        empty = CliOptions(io=io, title="pyg empty")
+
+        self.assertEqual(run_cli((), many, ["nonsense"]), 1)
+        self.assertEqual(
+            errors[-1], "many: nonsense is not an action; --help lists the 8 it has"
+        )
+        self.assertEqual(run_cli((), lone, ["nonsense"]), 1)
+        self.assertEqual(errors[-1], "lonely: nonsense is not an action; use only")
+        self.assertEqual(run_cli((), empty, ["nonsense"]), 1)
+        self.assertEqual(
+            errors[-1], "empty: nonsense is not an action; --help lists what it does"
+        )
 
     def test_help_shows_operations_on_their_own_flags_and_words(self) -> None:
         io, printed, errors = _io()
@@ -237,6 +344,51 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(run_cli((), options, ["how"]), 1)
         self.assertEqual(errors, ["how: the answer needs a question"])
         self.assertEqual(printed, [])
+
+    def test_a_refused_input_names_the_flag_and_no_url(self) -> None:
+        io, printed, errors = _io()
+
+        def refuse(_context: Any) -> Any:
+            return _RequiredFlag()
+
+        options = CliOptions(commands={"how": CliCustomCommand(handler=refuse)}, io=io)
+        self.assertEqual(run_cli((), options, ["how"]), 1)
+        self.assertEqual(printed, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("how: ", errors[0])
+        self.assertIn("--budget is required", errors[0])
+        self.assertNotIn("errors.pydantic.dev", errors[0])
+        self.assertNotIn("\n", errors[0])
+
+    def test_an_unexpected_flag_is_named_as_one(self) -> None:
+        io, _printed, errors = _io()
+
+        def refuse(_context: Any) -> Any:
+            return _NoExtraFields(question="why", no_open=True)
+
+        options = CliOptions(commands={"how": CliCustomCommand(handler=refuse)}, io=io)
+        self.assertEqual(run_cli((), options, ["how"]), 1)
+        self.assertIn("--no-open is not an option here", errors[0])
+        self.assertNotIn("errors.pydantic.dev", errors[0])
+
+    def test_a_flag_the_command_never_declared_is_refused(self) -> None:
+        io, printed, errors = _io()
+
+        def handler(context: Any) -> None:
+            context.log(str(context.input))
+
+        options = CliOptions(
+            commands={
+                "how": CliCustomCommand(
+                    handler=handler, params=(CliParameter("question", True),)
+                )
+            },
+            io=io,
+        )
+        self.assertEqual(run_cli((), options, ["how", "--question=why", "--reprot=x"]), 1)
+        self.assertEqual(printed, [])
+        self.assertIn("--reprot is not an option here", errors[0])
+        self.assertEqual(run_cli((), options, ["how", "--question=why"]), 0)
 
     def test_transport_is_required_only_for_operations(self) -> None:
         io, _printed, errors = _io()

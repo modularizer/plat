@@ -1,22 +1,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any, TypeVar, cast
+from typing import Any, Protocol, TypeVar, cast, overload
 
 from .metadata import ensure_controller_meta
 from .server_types import ControllerMeta, HttpMethod, RouteMeta
 
 F = TypeVar("F", bound=Callable[..., Any])
+C = TypeVar("C", bound=type[Any])
 ROUTE_METADATA_KEY = "__plat_route_meta__"
 
 
 def Controller(
     controller_name: str | None = None,
     opts: Mapping[str, Any] | None = None,
-):
+) -> Callable[[C], C]:
     options = dict(opts or {})
 
-    def decorator(cls: type) -> type:
+    def decorator(cls: C) -> C:
         meta = ensure_controller_meta(cls)
         _apply_controller_options(meta, cls, controller_name, options)
         return cls
@@ -38,7 +39,23 @@ def _apply_controller_options(
     meta.cache = options.get("cache")
 
 
-def _route_decorator(method: HttpMethod):
+class RouteDecorator(Protocol):
+    """Name the two ways a route decorator is used: alone, or with a path and options."""
+
+    @overload
+    def __call__(self, fn: F, /) -> F:
+        """Decorate a controller operation that keeps its own name as the route path."""
+        ...
+
+    @overload
+    def __call__(
+        self, path: str = "/", opts: Mapping[str, Any] | None = None, /
+    ) -> Callable[[F], F]:
+        """Decorate a controller operation with the address and options it declares."""
+        ...
+
+
+def _route_decorator(method: HttpMethod) -> RouteDecorator:
     def factory(
         arg: str | Mapping[str, Any] | F | None = None,
         opts: Mapping[str, Any] | None = None,
@@ -60,7 +77,7 @@ def _route_decorator(method: HttpMethod):
 
         return decorator
 
-    return factory
+    return cast(RouteDecorator, factory)
 
 
 def _decorate_route(
@@ -88,3 +105,5 @@ POST = _route_decorator("POST")
 PUT = _route_decorator("PUT")
 PATCH = _route_decorator("PATCH")
 DELETE = _route_decorator("DELETE")
+STREAM = _route_decorator("WEBSOCKET")
+"""Declare a persistent socket route that pushes typed payloads while work happens."""
